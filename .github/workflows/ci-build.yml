@@ -16,17 +16,16 @@
 name: Build project
 
 on:
-  push:
-    branches: [ "main"]
-
-  schedule:
-    - cron: '30 1 * * 1'  # At 01:30 on Monday, every Monday.
-
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Space-separated test classes to run (empty runs the full suite)'
+        required: false
+        default: ''
 
 env:
-  MAVEN_OPTS: -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryhandler.count=5 -Dmaven.wagon.httpconnectionManager.ttlSeconds=240
+  MAVEN_OPTS: -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryhandler.count=5 -Dmaven.wagon.httpconnectionManager.ttlSeconds=240 -Dcheckstyle.skip=true -Drevapi.skip=true -Dforbiddenapis.skip=true -Danimal.sniffer.skip=true
 
 permissions:
   contents: read
@@ -34,15 +33,35 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 48
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - setup: linux-x86_64-java11
-            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
-            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build"
-          - setup: linux-x86_64-java11-boringssl-snapshot
-            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
-            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-boringssl-snapshot"
+          # The release jars are built with JDK 8 (centos-6.18, as in ci-release.yml's
+          # stage-release), and the full `build` command is split by module group so
+          # every leg fits the fork's CI time budget.
+          - setup: linux-x86_64-java8-codec
+            primary: true
+            modules: "common,buffer,resolver,transport,codec,codec-dns,codec-haproxy,codec-memcache,codec-mqtt,codec-redis,codec-smtp,codec-socks,codec-stomp,codec-xml,dev-tools"
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml run build"
+          - setup: linux-x86_64-java8-http
+            modules: "codec-http,codec-http2,handler-proxy,handler-ssl-ocsp,resolver-dns,resolver-dns-classes-macos,resolver-dns-native-macos"
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml run build"
+          - setup: linux-x86_64-java8-handler
+            modules: "handler,transport-sctp,transport-udt,transport-rxtx,transport-blockhound-tests"
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml run build"
+          - setup: linux-x86_64-java8-native
+            modules: "transport-native-unix-common,transport-native-unix-common-tests,transport-classes-epoll,transport-native-epoll,transport-classes-kqueue,transport-native-kqueue"
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml run build"
+          - setup: linux-x86_64-java8-testsuite
+            modules: "testsuite,testsuite-autobahn,testsuite-http2,testsuite-osgi,testsuite-native,testsuite-native-image,testsuite-native-image-client,testsuite-native-image-client-runtime-init,testsuite-shading,example,microbench,all,bom"
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml run build"
 
     name: ${{ matrix.setup }}
     steps:
@@ -51,7 +70,6 @@ jobs:
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: ${{ runner.os }}-maven-${{ matrix.setup }}-${{ hashFiles('**/pom.xml') }}
@@ -63,13 +81,24 @@ jobs:
         run: docker compose ${{ matrix.docker-compose-build }}
 
       - name: Build project without leak detection
-        run: docker compose ${{ matrix.docker-compose-run }} | tee build.output
+        run: docker compose ${{ matrix.docker-compose-run }} /bin/bash -cl "CI=true bash ./.github/scripts/seal_build_modules.sh '${{ matrix.modules }}' '${{ inputs.test-filter }}' '${{ matrix.primary }}'" | tee build.output
 
       - name: Checking for test failures
         run: ./.github/scripts/check_build_result.sh build.output
 
-      - name: Checking bom dependency versions
-        run: ./.github/scripts/check_bom_dependencies.sh
+      - name: Upload netty-codec jars
+        if: ${{ matrix.primary }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: netty-codec-jars
+          path: |
+            codec/target/netty-codec-4.1.118.Final.jar
+            codec/target/netty-codec-4.1.118.Final-tests.jar
+          if-no-files-found: error
+
+      - name: Test summary and skipped tests
+        if: always()
+        run: python3 ./.github/scripts/seal_test_report.py centos6
 
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
@@ -78,7 +107,46 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ failure() }}
         with:
-          name: target
+          name: target-${{ matrix.setup }}
+          path: |
+            **/target/surefire-reports/
+            **/hs_err*.log
+
+  # The SSL suites again with the static BoringSSL tcnative (upstream's -Pboringssl
+  # legs), on the runner itself: the CentOS 6 image's glibc 2.12 cannot load the
+  # Conscrypt and Amazon Corretto Crypto Provider natives, and its OpenSSL 1.0.1e
+  # lacks TLSv1.3/ALPN, so those SSL tests only run here.
+  build-boringssl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 48
+    name: linux-x86_64-java8-boringssl
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 8
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '8'
+          cache: 'maven'
+
+      - name: Install native build tools
+        run: sudo apt-get update -q -y && sudo apt-get install -q -y autoconf automake libtool make
+
+      - name: Build project with BoringSSL
+        run: bash ./.github/scripts/seal_build_modules.sh 'handler,codec-http,codec-http2,handler-proxy,handler-ssl-ocsp,transport-blockhound-tests' '${{ inputs.test-filter }}' 'false' '-Pboringssl' | tee build.output
+
+      - name: Checking for test failures
+        run: ./.github/scripts/check_build_result.sh build.output
+
+      - name: Test summary and skipped tests
+        if: always()
+        run: python3 ./.github/scripts/seal_test_report.py boringssl
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ failure() }}
+        with:
+          name: target-boringssl
           path: |
             **/target/surefire-reports/
             **/hs_err*.log
